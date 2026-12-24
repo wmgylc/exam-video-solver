@@ -11,7 +11,7 @@ disable-model-invocation: true
 ## 约束
 
 - **严禁修改任何 `AGENTS.md`**。
-- 仅使用 Python 3 标准库、仓库内置的 `ffmpeg`/`ffprobe`（Apple Silicon）和 macOS 原生 Swift/Vision，不依赖第三方 pip 包；非 Apple Silicon 自动回退系统 `ffmpeg`。
+- 仅使用 Python 3 标准库、仓库内置的 `ffmpeg`/`ffprobe` 与 OCR 工具（Apple Silicon）和 macOS 原生 Vision，不依赖第三方 pip 包；非 Apple Silicon 自动回退系统 `ffmpeg`，并用系统 `swiftc` 编译 OCR 工具。
 - 画面变化检测默认裁掉顶部 20%（`--crop-top 0.20`），避开状态栏和倒计时；OCR 截图保留完整画面。
 - OCR 前默认二值化（`--ocr-threshold 160`）去掉浅色水印；识别后自动清洗界面文字并过滤非题目画面。
 
@@ -25,7 +25,7 @@ disable-model-invocation: true
    ```bash
    python3 ~/.agents/skills/exam-video-solver/scripts/extract_and_ocr.py "<视频路径>"
    ```
-   脚本自动编译并缓存 `ocr_vision.swift` 到 `~/.cache/exam-video-solver/ocr_vision`（不可写时退回 `/tmp`），输出目录包含：
+   Apple Silicon 直接使用内置 OCR 工具；其他环境自动编译并缓存 `ocr_vision.swift` 到 `~/.cache/exam-video-solver/ocr_vision`（不可写时退回 `/tmp`）。默认以保守并发流水线执行（截帧最多 4 线程、OCR 最多 2 进程，可用 `--workers` 调整），输出目录包含：
    - `frames/frame_XXXX.png` 关键帧原图（看图补全用）与 `frames_ocr/` 二值化图；
    - `ocr_result.json`：时间点、题号、缺失题号、识别文本、行置信度与边界框、被过滤/去重记录；
    - `questions_raw.txt`：按顺序整理后的题目文本。
