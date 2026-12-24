@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "logger_module": "scripts/log_contract.py",
+  "services": ["exam-video-solver"],
+  "probe_command": "python3 scripts/log_probe.py"
+}

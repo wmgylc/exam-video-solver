@@ -62,6 +62,12 @@ python3 ~/.agents/skills/exam-video-solver/scripts/extract_and_ocr.py "/path/to/
 - 所有视频处理与 OCR 均在本机完成，不会上传网络。
 - 已用含倒计时、斜向水印、快速翻题和等待页的录屏做过端到端测试。
 
+## 测试与部署
+
+- 运行 `./test.sh` 执行纯标准库单元测试与 Python 语法检查，不依赖 macOS Vision 或 FFmpeg。
+- 运行日志遵循统一单行 JSON 契约，配置见 `.log-contract.json`，探针脚本为 `scripts/log_probe.py`。
+- `./deploy.sh` 用于统一部署门禁校验：检查必要文件与脚本语法；该技能包默认在本地 macOS 使用，无需常驻服务。设置 `EXAM_VIDEO_SOLVER_INSTALL_DIR` 时会把技能包同步到指定目录。
+
 ## 目录结构
 
 ```text
