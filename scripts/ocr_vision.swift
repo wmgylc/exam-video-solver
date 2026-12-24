@@ -167,9 +167,10 @@ private func recognizeImage(at path: String) -> ImageOCRResult {
     return ImageOCRResult(path: path, text: fullText, lines: lines, error: nil)
 }
 
-private func parseArguments() -> [String] {
+private func parseArguments() -> (paths: [String], workers: Int) {
     let args = Array(CommandLine.arguments.dropFirst())
     var paths: [String] = []
+    var workers = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount))
     var i = 0
     while i < args.count {
         let arg = args[i]
@@ -200,23 +201,47 @@ private func parseArguments() -> [String] {
                 exit(2)
             }
         } else if arg == "--help" || arg == "-h" {
-            fputs("Usage: ocr_vision [--stdin] [--file-list <path>] [image1 image2 ...]\n", stderr)
+            fputs("Usage: ocr_vision [--stdin] [--file-list <path>] [--workers <n>] [image1 image2 ...]\n", stderr)
             exit(0)
+        } else if arg == "--workers" {
+            if i + 1 < args.count, let value = Int(args[i + 1]), value > 0 {
+                workers = value
+                i += 1
+            } else {
+                fputs("Error: --workers requires a positive integer\n", stderr)
+                exit(2)
+            }
         } else {
             paths.append(arg)
         }
         i += 1
     }
-    return paths
+    return (paths, workers)
 }
 
-let imagePaths = parseArguments()
+let parsed = parseArguments()
+let imagePaths = parsed.paths
 if imagePaths.isEmpty {
-    fputs("Usage: ocr_vision [--stdin] [--file-list <path>] [image1 image2 ...]\n", stderr)
+    fputs("Usage: ocr_vision [--stdin] [--file-list <path>] [--workers <n>] [image1 image2 ...]\n", stderr)
     exit(1)
 }
 
-let results = imagePaths.map { recognizeImage(at: $0) }
+let resultLock = NSLock()
+var rawResults = [ImageOCRResult?](repeating: nil, count: imagePaths.count)
+let queue = OperationQueue()
+queue.maxConcurrentOperationCount = parsed.workers
+for (index, path) in imagePaths.enumerated() {
+    queue.addOperation {
+        let result = recognizeImage(at: path)
+        resultLock.lock()
+        rawResults[index] = result
+        resultLock.unlock()
+    }
+}
+queue.waitUntilAllOperationsAreFinished()
+let results = imagePaths.enumerated().map { index, path in
+    rawResults[index] ?? ImageOCRResult(path: path, text: "", lines: [], error: "ocr task failed")
+}
 let output = OCRBatchOutput(results: results)
 
 let encoder = JSONEncoder()

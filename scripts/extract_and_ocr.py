@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import difflib
 import json
 import os
@@ -64,6 +65,12 @@ def parse_args() -> argparse.Namespace:
         "--keep-all-frames",
         action="store_true",
         help="保留去重前的所有候选关键帧 PNG 供调试",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="并行截帧线程数（默认自动，最多 4；OCR 另用最多 2 个进程）",
     )
     return parser.parse_args()
 
@@ -251,9 +258,15 @@ def detect_candidates(
     return candidates
 
 
-def extract_frame_png(
-    video_path: Path, timestamp: float, output_png: Path, ffmpeg_bin: str
-) -> None:
+def extract_frame_pair(
+    video_path: Path,
+    timestamp: float,
+    frame_png: Path,
+    ocr_png: Path,
+    threshold: int,
+    ffmpeg_bin: str,
+) -> Path:
+    """一次 ffmpeg 调用同时抽取原图与二值化 OCR 图，减少进程启动和视频跳转。"""
     cmd = [
         ffmpeg_bin,
         "-v",
@@ -263,42 +276,83 @@ def extract_frame_png(
         f"{timestamp:.3f}",
         "-i",
         str(video_path),
-        "-frames:v",
-        "1",
-        str(output_png),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0 or not output_png.exists():
-        raise SystemExit(
-            f"ffmpeg 抽取关键帧失败 (t={timestamp:.3f}s -> {output_png}):\n{proc.stderr.strip()}"
-        )
-
-
-def extract_ocr_png(
-    src_png: Path, dst_png: Path, threshold: int, ffmpeg_bin: str
-) -> Path:
-    """生成二值化副本用于 OCR，去掉浅色水印等干扰。"""
     if threshold <= 0:
-        return src_png
-    cmd = [
-        ffmpeg_bin,
-        "-v",
-        "error",
-        "-y",
-        "-i",
-        str(src_png),
-        "-vf",
-        f"format=gray,lut=y='if(lt(val,{threshold}),0,255)'",
-        "-frames:v",
-        "1",
-        str(dst_png),
-    ]
+        cmd += ["-frames:v", "1", str(frame_png)]
+        ocr_path = frame_png
+    else:
+        cmd += [
+            "-filter_complex",
+            "[0:v]split=2[orig][bw];"
+            f"[bw]format=gray,lut=y='if(lt(val,{threshold}),0,255)'[bwout]",
+            "-map",
+            "[orig]",
+            "-frames:v",
+            "1",
+            str(frame_png),
+            "-map",
+            "[bwout]",
+            "-frames:v",
+            "1",
+            str(ocr_png),
+        ]
+        ocr_path = ocr_png
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0 or not dst_png.exists():
+    outputs = [frame_png, ocr_path] if threshold > 0 else [frame_png]
+    if proc.returncode != 0 or any(not path.exists() for path in outputs):
         raise SystemExit(
-            f"生成 OCR 二值化图失败 ({src_png} -> {dst_png}):\n{proc.stderr.strip()}"
+            f"ffmpeg 抽取关键帧失败 (t={timestamp:.3f}s -> {frame_png}):\n{proc.stderr.strip()}"
         )
-    return dst_png
+    return ocr_path
+
+
+def extract_and_ocr_candidates(
+    video_path: Path,
+    candidates: list[dict[str, Any]],
+    frames_dir: Path,
+    ocr_frames_dir: Path,
+    threshold: int,
+    ffmpeg_bin: str,
+    swift_bin: Path,
+    workers: int,
+) -> dict[str, dict[str, Any]]:
+    if not candidates:
+        return {}
+
+    def extract_one(cand: dict[str, Any]) -> Path:
+        frame_png = frames_dir / f"frame_{cand['segment_index']:04d}.png"
+        ocr_png = ocr_frames_dir / f"frame_{cand['segment_index']:04d}_ocr.png"
+        ocr_path = extract_frame_pair(
+            video_path, cand["timestamp"], frame_png, ocr_png, threshold, ffmpeg_bin
+        )
+        cand["frame_path"] = str(frame_png.resolve())
+        cand["ocr_frame_path"] = str(ocr_path.resolve())
+        return ocr_path
+
+    # Vision 在单进程内的并发识别加速有限，默认用小批量多进程并保持保守并发。
+    ocr_processes = max(1, min(2, workers))
+    target_batches = ocr_processes * 3
+    batch_size = max(4, (len(candidates) + target_batches - 1) // target_batches)
+    ocr_results: dict[str, dict[str, Any]] = {}
+
+    with (
+        ThreadPoolExecutor(max_workers=workers) as extract_pool,
+        ThreadPoolExecutor(max_workers=ocr_processes) as ocr_pool,
+    ):
+        extraction_futures = [extract_pool.submit(extract_one, cand) for cand in candidates]
+        ocr_futures = []
+        pending: list[Path] = []
+        for future in as_completed(extraction_futures):
+            pending.append(future.result())
+            if len(pending) >= batch_size:
+                ocr_futures.append(ocr_pool.submit(run_vision_ocr_batch, swift_bin, pending))
+                pending = []
+        if pending:
+            ocr_futures.append(ocr_pool.submit(run_vision_ocr_batch, swift_bin, pending))
+        for future in ocr_futures:
+            for item in future.result():
+                ocr_results[item["path"]] = item
+    return ocr_results
 
 
 QUESTION_TYPE_RE = re.compile(r"(单选题|多选题|判断题|填空题|简答题|不定项选择题)")
@@ -393,6 +447,16 @@ def analyze_question_text(lines: list[str]) -> tuple[str, int | None, bool]:
 
 
 def resolve_swift_binary(swift_src: Path) -> Path:
+    vendor_bin = (
+        Path(__file__).resolve().parent.parent / "vendor" / "ocr_vision" / "ocr_vision"
+    )
+    if (
+        platform.machine() == "arm64"
+        and vendor_bin.is_file()
+        and os.access(vendor_bin, os.X_OK)
+    ):
+        return vendor_bin
+
     target: Path | None = None
     for cand in (
         Path.home() / ".cache" / "exam-video-solver" / "ocr_vision",
@@ -438,12 +502,14 @@ def resolve_swift_binary(swift_src: Path) -> Path:
     return target
 
 
-def run_vision_ocr(swift_bin: Path, frame_paths: list[Path]) -> dict[str, dict[str, Any]]:
+def run_vision_ocr_batch(
+    swift_bin: Path, frame_paths: list[Path]
+) -> list[dict[str, Any]]:
     if not frame_paths:
-        return {}
+        return []
     stdin = "\n".join(str(p.resolve()) for p in frame_paths) + "\n"
     proc = subprocess.run(
-        [str(swift_bin), "--stdin"],
+        [str(swift_bin), "--workers", "1", "--stdin"],
         input=stdin,
         capture_output=True,
         text=True,
@@ -452,7 +518,7 @@ def run_vision_ocr(swift_bin: Path, frame_paths: list[Path]) -> dict[str, dict[s
     if proc.returncode != 0:
         raise SystemExit(f"Vision OCR 运行失败:\n{proc.stderr.strip()}")
     payload = json.loads(proc.stdout)
-    return {item["path"]: item for item in payload.get("results", [])}
+    return payload.get("results", [])
 
 
 def text_similarity(a: str, b: str) -> float:
@@ -555,7 +621,10 @@ def main() -> None:
         raise SystemExit("--text-sim-threshold 必须在 [0.0, 1.0] 范围内")
     if not (0 <= args.ocr_threshold <= 255):
         raise SystemExit("--ocr-threshold 必须在 [0, 255] 范围内")
+    if args.workers < 0:
+        raise SystemExit("--workers 不能为负数")
     ffmpeg_bin, ffprobe_bin = resolve_media_tools()
+    workers = args.workers or min(4, max(2, os.cpu_count() or 2))
 
     video_path = Path(args.video).expanduser().resolve()
     if not video_path.exists():
@@ -579,21 +648,21 @@ def main() -> None:
         sampled_frames, args.sample_fps, args.diff_threshold, meta["duration"]
     )
 
-    ocr_paths: list[Path] = []
-    for cand in candidates:
-        frame_png = frames_dir / f"frame_{cand['segment_index']:04d}.png"
-        extract_frame_png(video_path, cand["timestamp"], frame_png, ffmpeg_bin)
-        cand["frame_path"] = str(frame_png.resolve())
-        ocr_png = ocr_frames_dir / f"frame_{cand['segment_index']:04d}_ocr.png"
-        ocr_path = extract_ocr_png(frame_png, ocr_png, args.ocr_threshold, ffmpeg_bin)
-        cand["ocr_frame_path"] = str(ocr_path.resolve())
-        ocr_paths.append(ocr_path)
-
     script_dir = Path(__file__).resolve().parent
     swift_src = script_dir / "ocr_vision.swift"
     if not swift_src.exists():
         raise SystemExit(f"缺少 OCR 脚本: {swift_src}")
-    ocr_map = run_vision_ocr(resolve_swift_binary(swift_src), ocr_paths)
+    swift_bin = resolve_swift_binary(swift_src)
+    ocr_map = extract_and_ocr_candidates(
+        video_path,
+        candidates,
+        frames_dir,
+        ocr_frames_dir,
+        args.ocr_threshold,
+        ffmpeg_bin,
+        swift_bin,
+        workers,
+    )
 
     items: list[dict[str, Any]] = []
     for cand in candidates:
@@ -652,6 +721,7 @@ def main() -> None:
             "text_sim_threshold": args.text_sim_threshold,
             "ocr_threshold": args.ocr_threshold,
             "keep_all_frames": args.keep_all_frames,
+            "workers": workers,
         },
         "detect_crop_box_px": {
             "width": crop_box[0],
