@@ -7,13 +7,21 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import difflib
 import json
+import logging
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
 import subprocess
+import sys
 from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from log_contract import configure_logging  # noqa: E402
 
 
 DETECT_WIDTH = 128
@@ -613,7 +621,24 @@ def write_questions_txt(path: Path, kept_items: list[dict[str, Any]]) -> None:
 
 
 def main() -> None:
+    configure_logging(level=logging.INFO, stream=sys.stderr)
+    logger = logging.getLogger("exam_video_solver.extract")
     args = parse_args()
+    logger.info(
+        "开始处理录屏",
+        extra={
+            "event": "extract_started",
+            "fields": {
+                "sample_fps": args.sample_fps,
+                "crop_top": args.crop_top,
+                "diff_threshold": args.diff_threshold,
+                "text_sim_threshold": args.text_sim_threshold,
+                "ocr_threshold": args.ocr_threshold,
+                "keep_all_frames": args.keep_all_frames,
+                "workers": args.workers,
+            },
+        },
+    )
 
     if args.sample_fps <= 0:
         raise SystemExit("--sample-fps 必须大于 0")
@@ -642,10 +667,32 @@ def main() -> None:
 
     meta = probe_video(video_path, ffprobe_bin)
     crop_box = compute_crop_box(meta["width"], meta["height"], args.crop_top)
+    logger.info(
+        "视频信息探测完成",
+        extra={
+            "event": "video_probed",
+            "fields": {
+                "duration_s": meta["duration"],
+                "width": meta["width"],
+                "height": meta["height"],
+                "fps": meta["fps"],
+            },
+        },
+    )
 
     sampled_frames = stream_gray_frames(video_path, args.sample_fps, crop_box, ffmpeg_bin)
     candidates = detect_candidates(
         sampled_frames, args.sample_fps, args.diff_threshold, meta["duration"]
+    )
+    logger.info(
+        "候选关键帧检测完成",
+        extra={
+            "event": "candidates_detected",
+            "fields": {
+                "sampled_frames": len(sampled_frames),
+                "candidate_frames": len(candidates),
+            },
+        },
     )
 
     script_dir = Path(__file__).resolve().parent
@@ -662,6 +709,16 @@ def main() -> None:
         ffmpeg_bin,
         swift_bin,
         workers,
+    )
+    logger.info(
+        "候选帧 OCR 完成",
+        extra={
+            "event": "ocr_completed",
+            "fields": {
+                "candidate_frames": len(candidates),
+                "ocr_results": len(ocr_map),
+            },
+        },
     )
 
     items: list[dict[str, Any]] = []
@@ -697,6 +754,17 @@ def main() -> None:
 
     kept_items, removed_items = deduplicate_items(
         valid_items, args.text_sim_threshold, args.keep_all_frames
+    )
+    logger.info(
+        "题目过滤与去重完成",
+        extra={
+            "event": "questions_filtered",
+            "fields": {
+                "filtered_non_question": len(filtered_out),
+                "kept_questions": len(kept_items),
+                "removed_duplicates": len(removed_items),
+            },
+        },
     )
 
     detected_numbers = [
@@ -744,6 +812,17 @@ def main() -> None:
         encoding="utf-8",
     )
     write_questions_txt(questions_txt_path, kept_items)
+    logger.info(
+        "结果文件已写入",
+        extra={
+            "event": "results_written",
+            "fields": {
+                "kept_questions": len(kept_items),
+                "missing_questions": len(missing_numbers),
+                "out_dir": str(out_dir),
+            },
+        },
+    )
 
     print(
         json.dumps(
