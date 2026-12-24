@@ -12,7 +12,7 @@
 
 - macOS（OCR 依赖系统 Vision 框架）
 - Python 3（仅使用标准库）
-- ffmpeg / ffprobe：`brew install ffmpeg`
+- FFmpeg / ffprobe：已随仓库内置在 `vendor/ffmpeg`（Apple Silicon 版本，无需安装）；Intel Mac 会自动回退到系统 `ffmpeg`，可自行 `brew install ffmpeg`
 - Xcode Command Line Tools（提供 `swiftc`）：`xcode-select --install`
 
 ## 安装
@@ -65,9 +65,10 @@ python3 ~/.agents/skills/exam-video-solver/scripts/extract_and_ocr.py "/path/to/
 ```text
 .
 ├── SKILL.md                  # 技能定义与执行流程
-└── scripts
-    ├── extract_and_ocr.py    # 抽帧、去重、OCR 主脚本
-    └── ocr_vision.swift      # macOS Vision OCR 工具
+├── scripts
+│   ├── extract_and_ocr.py    # 抽帧、去重、OCR 主脚本
+│   └── ocr_vision.swift      # macOS Vision OCR 工具
+└── vendor/ffmpeg             # 内置 FFmpeg 8.1.2 可执行文件与依赖库
 ```
 
 ## 许可证

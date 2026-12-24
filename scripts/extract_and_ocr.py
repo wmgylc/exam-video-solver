@@ -8,6 +8,7 @@ import difflib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -67,9 +68,28 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def probe_video(video_path: Path) -> dict[str, Any]:
+def resolve_media_tools() -> tuple[str, str]:
+    vendor_dir = Path(__file__).resolve().parent.parent / "vendor" / "ffmpeg"
+    if platform.machine() == "arm64":
+        ffmpeg = vendor_dir / "ffmpeg"
+        ffprobe = vendor_dir / "ffprobe"
+        if (
+            ffmpeg.is_file()
+            and ffprobe.is_file()
+            and os.access(ffmpeg, os.X_OK)
+            and os.access(ffprobe, os.X_OK)
+        ):
+            return str(ffmpeg), str(ffprobe)
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if ffmpeg and ffprobe:
+        return ffmpeg, ffprobe
+    raise SystemExit("未找到可用的 ffmpeg/ffprobe（仓库内置版本仅支持 Apple Silicon，其他架构请先安装 ffmpeg）")
+
+
+def probe_video(video_path: Path, ffprobe_bin: str) -> dict[str, Any]:
     cmd = [
-        "ffprobe",
+        ffprobe_bin,
         "-v",
         "error",
         "-select_streams",
@@ -124,11 +144,12 @@ def stream_gray_frames(
     video_path: Path,
     sample_fps: float,
     crop_box: tuple[int, int, int, int],
+    ffmpeg_bin: str,
 ) -> list[bytes]:
     cw, ch, cx, cy = crop_box
     vf = f"fps={sample_fps},crop={cw}:{ch}:{cx}:{cy},scale={DETECT_WIDTH}:{DETECT_HEIGHT}:flags=area"
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-v",
         "error",
         "-i",
@@ -230,9 +251,11 @@ def detect_candidates(
     return candidates
 
 
-def extract_frame_png(video_path: Path, timestamp: float, output_png: Path) -> None:
+def extract_frame_png(
+    video_path: Path, timestamp: float, output_png: Path, ffmpeg_bin: str
+) -> None:
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-v",
         "error",
         "-y",
@@ -251,12 +274,14 @@ def extract_frame_png(video_path: Path, timestamp: float, output_png: Path) -> N
         )
 
 
-def extract_ocr_png(src_png: Path, dst_png: Path, threshold: int) -> Path:
+def extract_ocr_png(
+    src_png: Path, dst_png: Path, threshold: int, ffmpeg_bin: str
+) -> Path:
     """生成二值化副本用于 OCR，去掉浅色水印等干扰。"""
     if threshold <= 0:
         return src_png
     cmd = [
-        "ffmpeg",
+        ffmpeg_bin,
         "-v",
         "error",
         "-y",
@@ -530,8 +555,7 @@ def main() -> None:
         raise SystemExit("--text-sim-threshold 必须在 [0.0, 1.0] 范围内")
     if not (0 <= args.ocr_threshold <= 255):
         raise SystemExit("--ocr-threshold 必须在 [0, 255] 范围内")
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        raise SystemExit("未找到 ffmpeg 或 ffprobe，请确认已安装。")
+    ffmpeg_bin, ffprobe_bin = resolve_media_tools()
 
     video_path = Path(args.video).expanduser().resolve()
     if not video_path.exists():
@@ -547,10 +571,10 @@ def main() -> None:
     frames_dir.mkdir(parents=True, exist_ok=True)
     ocr_frames_dir.mkdir(parents=True, exist_ok=True)
 
-    meta = probe_video(video_path)
+    meta = probe_video(video_path, ffprobe_bin)
     crop_box = compute_crop_box(meta["width"], meta["height"], args.crop_top)
 
-    sampled_frames = stream_gray_frames(video_path, args.sample_fps, crop_box)
+    sampled_frames = stream_gray_frames(video_path, args.sample_fps, crop_box, ffmpeg_bin)
     candidates = detect_candidates(
         sampled_frames, args.sample_fps, args.diff_threshold, meta["duration"]
     )
@@ -558,10 +582,10 @@ def main() -> None:
     ocr_paths: list[Path] = []
     for cand in candidates:
         frame_png = frames_dir / f"frame_{cand['segment_index']:04d}.png"
-        extract_frame_png(video_path, cand["timestamp"], frame_png)
+        extract_frame_png(video_path, cand["timestamp"], frame_png, ffmpeg_bin)
         cand["frame_path"] = str(frame_png.resolve())
         ocr_png = ocr_frames_dir / f"frame_{cand['segment_index']:04d}_ocr.png"
-        ocr_path = extract_ocr_png(frame_png, ocr_png, args.ocr_threshold)
+        ocr_path = extract_ocr_png(frame_png, ocr_png, args.ocr_threshold, ffmpeg_bin)
         cand["ocr_frame_path"] = str(ocr_path.resolve())
         ocr_paths.append(ocr_path)
 

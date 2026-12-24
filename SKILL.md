@@ -11,7 +11,7 @@ disable-model-invocation: true
 ## 约束
 
 - **严禁修改任何 `AGENTS.md`**。
-- 仅使用 Python 3 标准库、系统 `ffmpeg`/`ffprobe` 和 macOS 原生 Swift/Vision，不依赖第三方 pip 包。
+- 仅使用 Python 3 标准库、仓库内置的 `ffmpeg`/`ffprobe`（Apple Silicon）和 macOS 原生 Swift/Vision，不依赖第三方 pip 包；非 Apple Silicon 自动回退系统 `ffmpeg`。
 - 画面变化检测默认裁掉顶部 20%（`--crop-top 0.20`），避开状态栏和倒计时；OCR 截图保留完整画面。
 - OCR 前默认二值化（`--ocr-threshold 160`）去掉浅色水印；识别后自动清洗界面文字并过滤非题目画面。
 
